@@ -201,6 +201,7 @@ class IcebergCalving:
         self.elem2d_file = os.path.join(mesh_path, "elem2d.out")
         self.cavity_elvls_file = os.path.join(mesh_path, "cavity_elvls.out")
         self.cavity_depth_node_file = os.path.join(mesh_path, "cavity_depth@node.out")
+        self.cavity_nlvls_file = os.path.join(mesh_path, "cavity_nlvls.out")
         self.latest_restart_file = latest_restart_file
         self.abg = abg
 
@@ -308,6 +309,13 @@ class IcebergCalving:
                 " * WARNING: bcavities=True but cavity_depth@node.out not found; "
                 "cavity filtering skipped"
             )
+        # first wet level per node (FESOM ulevels_nod2D); > 1 = under an ice shelf
+        self._cavity_node_ulev = None
+        if self.bcavities and os.path.isfile(self.cavity_nlvls_file):
+            ulev = np.loadtxt(self.cavity_nlvls_file, dtype=int)
+            nids = self.nod2d.index.values.astype(int)
+            self._cavity_node_ulev = np.ones(int(nids.max()) + 1, dtype=int)
+            self._cavity_node_ulev[nids] = ulev[: len(nids)]
         if self.draft != "none":
             self._build_elem_max_thickness()
 
@@ -951,6 +959,12 @@ class IcebergCalving:
             cavity_node = self._cavity_node_depth != 0   # (max_nid+1,)
         else:
             cavity_node = np.zeros(max_nid + 1, dtype=bool)
+        # FESOM >= 2.6.12_IB detects ice-shelf nodes by ulevels_nod2D > 1
+        # (cavity_nlvls.out), and cavity_depth@node.out can disagree with it
+        # (e.g. cavity_depth = 0 at a node whose first wet level is 9).  Count
+        # a node as cavity if either says so, so no FESOM version rejects a seed.
+        if self.bcavities and self._cavity_node_ulev is not None:
+            cavity_node = cavity_node | (self._cavity_node_ulev[: max_nid + 1] > 1)
 
         # ── FESOM rejection: ALL nodes are (cavity OR boundary) ───────
         invalid_node = cavity_node | boundary_arr
