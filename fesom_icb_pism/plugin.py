@@ -1,9 +1,19 @@
 import f90nml
 import os
 
-from .icb_apply_distribution_functions import IcebergCalving
-
 from esm_runscripts.namelists import Namelist
+
+# generate does not import IcebergCalving (and with it pyfesom2) until it runs.
+# esm_plugin_manager loads every installed esm_tools.plugins entry point at
+# startup, for every setup, so a module-level import would pull pyfesom2 and its
+# dependencies into every esm_runscripts call, icebergs on or off, and one of
+# them failing to import would stop all of them.
+from .generate import (
+    count_restart_icebergs,
+    generate_iceberg_set,
+    seed_from_date,
+    write_num_non_melted,
+)
 
 
 def prep_icebergs(config):
@@ -29,27 +39,10 @@ def prep_icebergs(config):
                 # number of bergs FESOM can actually read.
                 num_lines = 0
             else:
-                with open(icb_restart) as f:
-                    num_lines = sum(1 for _ in f)
-            with open(num_file, "w") as f:
-                f.write(str(num_lines))
+                num_lines = count_restart_icebergs(icb_restart)
+            write_num_non_melted(num_file, num_lines)
 
         return config
-
-
-def _per_file(value, n, name):
-    """
-    One value per disch_file: a single value is used for all files, a list
-    must be as long as disch_file (same order).
-    """
-    if not isinstance(value, list):
-        return [value] * n
-    if len(value) != n:
-        raise ValueError(
-            f"fesom_icb_pism: {name} must be a single value or a list as long "
-            f"as disch_file ({n})"
-        )
-    return value
 
 
 def _plain(value):
@@ -70,7 +63,7 @@ def _fget(config, key, default=None):
 
 def _seed(config):
     date = config["general"]["current_date"]
-    return int(str(date.year) + str(date.month))
+    return seed_from_date(date.year, date.month)
 
 
 def update_icebergs(config):
@@ -92,9 +85,12 @@ def update_icebergs(config):
         iceberg_dir = _fget(config, 
             "iceberg_dir", config["general"]["experiment_couple_dir"]
         )
-        mesh_dir = config["fesom"][
-            "mesh_dir"
-        ]  # ["namelist_changes"]["namelist.config"]["paths"]["meshpath"]
+        # The mesh the icebergs are placed on. Defaults to fesom.mesh_dir; a setup
+        # whose FESOM runs on a different mesh (e.g. a submesh rebuilt each leg
+        # from the ice sheet geometry) sets icb_mesh_dir to that one, since the
+        # positions and element indices are only valid on the mesh FESOM reads.
+        mesh_dir = _fget(config, "icb_mesh_dir") or config["fesom"]["mesh_dir"]
+        print(f" * iceberg mesh: {mesh_dir}")
         basin_file = _fget(config, "basin_file", "")
         icb_restart_file = (
             _fget(config, "restart_in_sources", {}).get("icb_restart_ISM") or ""
@@ -133,6 +129,11 @@ def update_icebergs(config):
                 config["general"]["experiment_couple_dir"], "icb_carry_over.json"
             ),
             year=config["general"]["current_date"].year,
+            # release days: "none" (all 0, default) or "discharge" (from the
+            # time axis of disch_file, e.g. monthly PISM output, for icebergs
+            # smaller than icb_seasonal_max_area km2; larger ones on any day)
+            calving_season=_fget(config, "icb_calving_season"),
+            seasonal_max_area=_fget(config, "icb_seasonal_max_area", 10.0),
         )
         # per disch_file: a single value for all files, or a list in the order
         # of disch_file (e.g. ibareamax: [10000, 400] for [sh, greenland]).
@@ -147,70 +148,24 @@ def update_icebergs(config):
         else:
             abg = [0, 0, 0]
 
-        if isinstance(disch_file, list) or isinstance(basin_file, list):
-            if not (isinstance(disch_file, list) and isinstance(basin_file, list)):
-                raise ValueError(
-                    "fesom_icb_pism: disch_file and basin_file must both be lists "
-                    "or both be single paths"
-                )
-            if len(disch_file) != len(basin_file):
-                raise ValueError(
-                    "fesom_icb_pism: disch_file and basin_file need to be of same length"
-                )
-            n = len(disch_file)
-            domain = _per_file(_fget(config, "domain", "sh"), n, "domain")
-            geometry_file = _per_file(geometry_file, n, "icb_geometry_file")
-            ibareamax = _per_file(ibareamax, n, "ibareamax")
-            max_berg_years = _per_file(max_berg_years, n, "icb_max_berg_years")
-            fmode = "w"
-            for dfile, bfile, dom, gfile, amax, kyears in zip(
-                disch_file, basin_file, domain, geometry_file, ibareamax,
-                max_berg_years,
-            ):
-                ib = IcebergCalving(
-                    dfile,
-                    mesh_dir,
-                    iceberg_dir,
-                    bfile,
-                    icb_restart_file,
-                    scaling_factor=scaling_factor,
-                    seed=_seed(config),
-                    ibareamax=amax,
-                    max_berg_years=kyears,
-                    domain=dom,
-                    bcavities=bcavities,
-                    abg=abg,
-                    input_type=input_type,
-                    mesh_diag_file=mesh_diag_file,
-                    geometry_file=gfile,
-                    **size_kw,
-                )
-                ib.create_distribution()
-                ib.generate_icebergs(fmode=fmode)
-                fmode = "a"
-        else:
-            ib = IcebergCalving(
-                disch_file,
-                mesh_dir,
-                iceberg_dir,
-                basin_file,
-                icb_restart_file,
-                scaling_factor=scaling_factor,
-                seed=_seed(config),
-                ibareamax=_per_file(ibareamax, 1, "ibareamax")[0],
-                max_berg_years=_per_file(
-                    max_berg_years, 1, "icb_max_berg_years"
-                )[0],
-                domain=_fget(config, "domain", "sh"),
-                bcavities=bcavities,
-                abg=abg,
-                input_type=input_type,
-                mesh_diag_file=mesh_diag_file,
-                geometry_file=geometry_file,
-                **size_kw,
-            )
-            ib.create_distribution()
-            ib.generate_icebergs(fmode="w")
+        generate_iceberg_set(
+            disch_file,
+            basin_file,
+            mesh_dir,
+            iceberg_dir,
+            icb_restart_file,
+            scaling_factor=scaling_factor,
+            seed=_seed(config),
+            ibareamax=ibareamax,
+            max_berg_years=max_berg_years,
+            domain=_fget(config, "domain", "sh"),
+            bcavities=bcavities,
+            abg=abg,
+            input_type=input_type,
+            mesh_diag_file=mesh_diag_file,
+            geometry_file=geometry_file,
+            **size_kw,
+        )
     return config
 
 

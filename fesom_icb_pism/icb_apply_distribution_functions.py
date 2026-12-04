@@ -125,6 +125,21 @@ Sizes then follow the power law, and mass is conserved over the years
 instead of every year (a basin may run ahead by a few years of discharge,
 like episodic calving of large tabular bergs).
 
+Release season (calving_season="discharge"; default "none")
+-----------------------------------------------------------
+By default every iceberg has calving_day 0 and calves in the first time step
+of the leg.  With calving_season="discharge" the release days follow the time
+axis of the discharge file: the file is read with all its records (e.g.
+monthly PISM extra output, not time-averaged first), the icebergs carry the
+time mean of the discharge (the same mass as before), and the discharge of
+each basin and front type in each record is spread over the days of the year
+the record covers.  Iceberg objects smaller than seasonal_max_area (km², default
+10) draw their release day from that distribution, larger ones are released on
+any day of the year.  A file with yearly records gives a uniform season.  The
+last day of the year is left free (FESOM calves on
+istep > step_per_day * calving_day).  The release days come from a random
+stream of their own, so sizes and positions do not depend on calving_season.
+
 The carry per basin and front type [km³ ice] is kept in a small JSON file
 (default <couple dir>/icb_carry_over.json), one entry per model year:
     {"3382": {"sh|antarctica.16km.nc|1|0": -12.3, ...}, "3383": {...}}
@@ -171,6 +186,8 @@ class IcebergCalving:
         max_berg_years=None,
         carry_file=None,
         year=None,
+        calving_season=None,
+        seasonal_max_area=10.0,
     ):
         if isinstance(abg, type(None)):
             abg = [50, 15, -90]
@@ -260,6 +277,24 @@ class IcebergCalving:
         if self.carry_over:
             self._carry_in = self._read_carry()
             print(f" * carry_over  = True ({self.carry_file}, year {self.year})")
+        # release day of each iceberg in the year (see module docstring)
+        if isinstance(calving_season, type(None)):
+            calving_season = "none"
+        if calving_season not in ("none", "discharge"):
+            raise ValueError(
+                f"calving_season must be 'none' or 'discharge', not {calving_season!r}"
+            )
+        self.calving_season = calving_season
+        self.seasonal_max_area = (
+            0.0 if isinstance(seasonal_max_area, type(None))
+            else float(seasonal_max_area)
+        )
+        self.disch_records = None     # (time, cells) discharge per input record
+        self._record_span = None      # (time, 2) start/end as fraction of a year
+        self.season_cdf = {}          # (basin, ftype) -> cdf over the days of the year
+        print(f" * calving_season = {self.calving_season}"
+              + (f" (icebergs < {self.seasonal_max_area:g} km2 follow it)"
+                 if self.calving_season == "discharge" else ""))
         self.rho_ice_pism = 910.0    # PISM defaults, for the flotation test
         self.rho_sw_pism = 1028.0
         self.rho_sw = 1027.0         # sea water, for the draft limit
@@ -391,6 +426,79 @@ class IcebergCalving:
             f" * {len(self.df)} discharge cells across "
             f"{self.df_agg.index.get_level_values(0).nunique()} basins"
         )
+        if self.calving_season == "discharge":
+            self._build_season()
+
+    # ── release season from the discharge records ──────────────────────
+
+    N_SEASON_BINS = 365   # days of the year the release season is resolved in
+
+    def _season_overlaps(self):
+        """(records, bins): fraction of a year each record covers in each day
+        of the year (records longer than a year cover every day)."""
+        nb = self.N_SEASON_BINS
+        edges = np.arange(nb + 1) / nb
+        out = np.zeros((len(self._record_span), nb))
+        for r, (a, b) in enumerate(self._record_span):
+            s = a - math.floor(a)
+            e = s + (b - a)
+            for k in range(int(math.ceil(e)) + 1):
+                lo = np.maximum(s, edges[:-1] + k)
+                hi = np.minimum(e, edges[1:] + k)
+                out[r] += np.clip(hi - lo, 0.0, None)
+        return out
+
+    def _build_season(self):
+        """
+        Release season per basin and front type: the discharge of its cells in
+        each record, spread over the days of the year the record covers and
+        summed over all records (a climatology if the file spans several
+        years). Stored as a cumulative distribution over the days of the year.
+        Groups without discharge records release uniformly.
+        """
+        if self.disch_records is None or self._record_span is None:
+            print(" * WARNING: calving_season=discharge, but the discharge file "
+                  "has no time axis; icebergs are released uniformly over the year")
+            return
+        ov = self._season_overlaps()                                  # (T, nb)
+        loss = np.clip(-np.nan_to_num(self.disch_records), 0.0, None)  # (T, cells)
+        for key, grp in self.df.groupby(["basin", "ftype"]):
+            dens = loss[:, grp.index.values].sum(axis=1) @ ov
+            if dens.sum() > 0:
+                self.season_cdf[tuple(key)] = np.cumsum(dens) / dens.sum()
+        tot = loss.sum(axis=1) @ ov
+        if tot.sum() > 0:
+            month_end = np.cumsum([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31])
+            per_day = tot / tot.sum()
+            shares = np.diff(np.concatenate([[0.0], np.cumsum(per_day)[month_end - 1]]))
+            print(" * release season (all basins), share of the discharge per "
+                  "month Jan..Dec [%]: "
+                  + " ".join(f"{100 * s:.1f}" for s in shares))
+        else:
+            print(" * WARNING: no discharge in the records; icebergs are released "
+                  "uniformly over the year")
+
+    def _calving_days(self, key, length_km, rng):
+        """
+        Release day of each iceberg object in the year (FESOM calving_day).
+        calving_season="none": 0, all calve in the first time step (as before).
+        "discharge": objects smaller than seasonal_max_area [km2] are released
+        following their group's season, larger ones on any day. The last day
+        of the year is left free, since FESOM calves on
+        istep > step_per_day * calving_day and needs a step after it.
+        """
+        n = len(length_km)
+        if self.calving_season == "none":
+            return np.zeros(n)
+        pos = rng.random(n)
+        small = np.asarray(length_km) ** 2 < self.seasonal_max_area
+        cdf = self.season_cdf.get(tuple(key))
+        if cdf is not None and small.any():
+            k = int(small.sum())
+            b = np.minimum(np.searchsorted(cdf, rng.random(k), side="right"),
+                           cdf.size - 1)
+            pos[small] = (b + rng.random(k)) / cdf.size
+        return pos * 364.0
 
     def _aggregate_groups(self):
         """
@@ -470,6 +578,9 @@ class IcebergCalving:
         _choose_elem).
         """
         rng = np.random.default_rng(self.seed)
+        # release days from a stream of their own, so the sizes and positions
+        # do not depend on calving_season
+        season_rng = np.random.default_rng([abs(int(self.seed)), 2])
         fill = dict(getattr(self, "elem_fill", {}))   # 0-based elem -> m²
         all_rows = []
 
@@ -522,6 +633,9 @@ class IcebergCalving:
                 length = ib_df["length"].values.astype(float)   # km
                 depth = ib_df["depth"].values.astype(float)     # km
                 scal = ib_df["scaling"].values
+                # release days by the size the object calves with (before any
+                # thinning below)
+                cday = self._calving_days(key, length, season_rng)
                 ib_area = (length * 1e3) ** 2 * scal   # m²
                 chosen_global = np.empty(n_ib, dtype=int)
                 for k in np.argsort(-ib_area, kind="stable"):
@@ -570,6 +684,7 @@ class IcebergCalving:
                         "lon":     float(lons_ib[i]),
                         "lat":     float(lats_ib[i]),
                         "felem":   int(chosen_global[i]),
+                        "cday":    float(cday[i]),
                     })
 
                 pbar.update(1)
@@ -589,7 +704,7 @@ class IcebergCalving:
         # counted and released by FESOM a second time (mass duplication).
         out = pd.DataFrame(
             all_rows,
-            columns=["length", "depth", "scaling", "lon", "lat", "felem"],
+            columns=["length", "depth", "scaling", "lon", "lat", "felem", "cday"],
         )
         if out.empty:
             print(f" * no icebergs generated (files written empty, mode '{fmode}')")
@@ -607,7 +722,10 @@ class IcebergCalving:
         # integers: FESOM reads scaling into an INTEGER array
         _save("icb_scaling.dat",   out["scaling"].values.astype(int), fmt="%d")
         _save("icb_felem.dat",     out["felem"].values.astype(int), fmt="%d")
-        _save("icb_calving_day.dat",    np.zeros(len(out["lon"].values)))
+        if self.calving_season == "none":
+            _save("icb_calving_day.dat", np.zeros(len(out["lon"].values)))
+        else:
+            _save("icb_calving_day.dat", out["cday"].values, fmt="%.4f")
 
         print(f" * wrote {len(out)} iceberg records to {self.icb_path}")
         if self.carry_over:
@@ -690,10 +808,87 @@ class IcebergCalving:
         self.mesh = pf.load_mesh(self.mesh_path, self.abg, usepickle=False)
 
     def _read_pism_file(self):
+        """
+        Discharge field (time mean over the file's records, weighted by their
+        length) and, with calving_season="discharge", the records themselves
+        and their place in the year, from which the release days are drawn.
+        A file with one record is used as it is.
+        """
         print(f" * open discharge file: {self.ifile}")
-        self.fl = xr.open_dataset(self.ifile, decode_times=False).squeeze()
-        self.disch_field = self.fl[self.name_of_discharge]
-        self.disch_units = self.disch_field.units
+        ds = xr.open_dataset(self.ifile, decode_times=False)
+        field = ds[self.name_of_discharge]
+        self.disch_units = field.attrs.get("units", "")
+        if "time" in field.dims:
+            n = field.sizes["time"]
+            span = self._record_spans(ds, n)          # in years, end > start
+            w = span[:, 1] - span[:, 0]
+            if self.calving_season == "discharge":
+                self.disch_records = np.asarray(
+                    field.transpose("time", ...).values, dtype=np.float32
+                ).reshape(n, -1)
+                self._record_span = span
+            if n > 1:
+                print(f" * {n} discharge records, {w.sum():.2f} years; "
+                      "the icebergs carry their time mean")
+                field = field.weighted(xr.DataArray(w, dims="time")).mean("time")
+        self.fl = ds.squeeze()
+        self.disch_field = field.squeeze()
+
+    def _record_spans(self, ds, n):
+        """
+        Start and end of each record of ds, in years counted from 1 January of
+        the time axis' reference year (the fractional part is the place in the
+        year). From the time bounds if the file has them, else halfway between
+        neighbouring time values; a single record without bounds is taken as
+        one whole year.
+        """
+        t = ds["time"]
+        units = t.attrs.get("units", "seconds since 1-1-1")
+        cal = str(t.attrs.get("calendar", "standard")).lower()
+        bname = t.attrs.get("bounds")
+        if bname and bname in ds:
+            b = np.asarray(ds[bname].values, dtype=float).reshape(n, 2)
+        else:
+            tv = np.asarray(t.values, dtype=float).reshape(n)
+            if n == 1:
+                return np.array([[0.0, 1.0]])
+            mid = 0.5 * (tv[1:] + tv[:-1])
+            edges = np.concatenate([[2 * tv[0] - mid[0]], mid,
+                                    [2 * tv[-1] - mid[-1]]])
+            b = np.stack([edges[:-1], edges[1:]], axis=1)
+        return self._in_years(b, units, cal)
+
+    @staticmethod
+    def _in_years(values, units, cal):
+        """Time values (CF units and calendar) -> years since 1 January of the
+        reference year."""
+        unit, _, ref = units.partition(" since ")
+        sec = {"second": 1, "seconds": 1, "s": 1, "minute": 60, "minutes": 60,
+               "hour": 3600, "hours": 3600, "h": 3600,
+               "day": 86400, "days": 86400, "d": 86400}[unit.strip().lower()]
+        ref = ref.strip().replace("T", " ")
+        ref_date, _, ref_time = ref.partition(" ")
+        y0, m0, d0 = (int(float(x)) for x in ref_date.split("-")[:3])
+        hms = [float(x) for x in ref_time.split(":")] if ref_time else []
+        ref_sec = sum(v * f for v, f in zip(hms, (3600, 60, 1)))
+        fixed = {"365_day": 365, "noleap": 365, "360_day": 360,
+                 "366_day": 366, "all_leap": 366}
+        if cal in fixed:
+            ndays = fixed[cal]
+            months = ([30] * 12 if ndays == 360 else
+                      [31, 29 if ndays == 366 else 28, 31, 30, 31, 30, 31, 31,
+                       30, 31, 30, 31])
+            off = (sum(months[: m0 - 1]) + d0 - 1) * 86400 + ref_sec
+            return (np.asarray(values, dtype=float) * sec + off) / (ndays * 86400)
+        import cftime
+        dates = cftime.num2date(np.asarray(values, dtype=float).ravel(), units, cal)
+        out = []
+        for d in dates:
+            ylen = (cftime.datetime(d.year + 1, 1, 1, calendar=cal)
+                    - cftime.datetime(d.year, 1, 1, calendar=cal)).days
+            out.append(d.year - y0 + (d.dayofyr - 1 + (d.hour * 3600 + d.minute * 60
+                                                       + d.second) / 86400) / ylen)
+        return np.asarray(out).reshape(np.shape(values))
 
     def _get_pism_resolution(self):
         res_x = float((self.fl.x[-1] - self.fl.x[0]) / (len(self.fl.x) - 1))
@@ -711,6 +906,8 @@ class IcebergCalving:
             self.disch_field = (
                 self.disch_field * 1e12 / (self.res * self.res)
             )
+            if self.disch_records is not None:
+                self.disch_records = self.disch_records * (1e12 / (self.res * self.res))
 
     def _read_front_geometry(self):
         """
@@ -1138,6 +1335,8 @@ class IcebergCalving:
         self.data = disch_flat[mask]
         self.lons = lon_center[mask]
         self.lats = lat_center[mask]
+        if self.disch_records is not None:
+            self.disch_records = self.disch_records[:, mask]
         if self.size_from_ice:
             self.front_H = self._front_H2d.ravel()[mask]
             self.front_floating = self._front_float2d.ravel()[mask]
