@@ -70,6 +70,15 @@ fesom:
     icb_draft: deep
     icb_deep_max_rings: 10                    # how far "deep" searches (rings of neighbour elements)
 
+    # Release days. Default none: every iceberg calves in the first time step
+    # of the leg. discharge: from the time axis of disch_file, so write PISM's
+    # extra output monthly (ex_interval: monthly) and do not time-average it
+    # when making latest_discharge.nc; the icebergs still carry the time mean.
+    # Icebergs smaller than icb_seasonal_max_area [km2] follow the season of
+    # their basin, larger ones are released on any day.
+    icb_calving_season: discharge
+    icb_seasonal_max_area: 10
+
     # Optional size limit for grounded (tidewater) fronts: berg length <= ratio *
     # front thickness. Departs from the observed power law; default: off.
     # icb_length_thickness_ratio: 4.0
